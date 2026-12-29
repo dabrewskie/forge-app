@@ -1,7 +1,7 @@
 /* Forge — offline workout + body-comp log. All data lives in localStorage on this device. */
 'use strict';
 const KEY = 'forge.v1'; // storage key: never change (keeps existing data)
-const APP_VERSION = 'v5 (2026-11-24)';
+const APP_VERSION = 'v6 (2026-12-29)';
 const WD = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 const $ = (s, el = document) => el.querySelector(s);
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -183,6 +183,7 @@ document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () =>
 function applyTheme() { document.documentElement.dataset.theme = S.settings.theme || 'dark'; }
 
 function render() {
+  rollFoodDay();
   applyTheme();
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   const v = $('#view');
@@ -705,7 +706,7 @@ function summary() {
   for (let d = start; d <= end; d = addDays(d, 1)) { const x = foodTotals(d); if (x.n) fd.push(`${fmtDate(d)} ${r0(x.kcal)} kcal ${r0(x.p)}P ${r0(x.f)}F ${r0(x.c)}C`); }
   lines.push(fd.length ? `Food (targets ${T.kcal || '–'} kcal ${T.p || '–'}P ${T.f || '–'}F ${T.c || '–'}C):` : 'Food: nothing logged in the Food tab');
   fd.forEach(x => lines.push(`- ${x}`));
-  const td = foodOn(end); if (td.length) lines.push(`Today's foods: ${td.map(e => `${e.name} ${r0(e.kcal)}`).join('; ')}`);
+  const td = foodOn(end); if (td.length) lines.push(`Today's foods: ${td.map(e => `${e.name} ${r0(e.kcal)} kcal ${r1(e.p)}P`).join('; ')}`);
   const cw = S.cardio.filter(c => c.date >= start && c.date <= end).sort((a, b) => (a.date + a.t).localeCompare(b.date + b.t));
   const z2old = dl.reduce((p, x) => p + (x.z2 || 0), 0);
   lines.push(`Cardio: ${cw.length} session${cw.length === 1 ? '' : 's'}, ${cw.reduce((p, c) => p + (+c.min || 0), 0)} min (${cw.filter(c => c.hard).length} hard)${z2old ? ` + ${z2old} min from Zone 2 box` : ''} · plan: 2 hard (Mon A, Thu B) + 2–3 zone-2 walks`);
@@ -757,6 +758,15 @@ const r1 = n => Math.round((+n || 0) * 10) / 10;
 const r0 = n => Math.round(+n || 0);
 function defaultMeal() { const h = new Date().getHours() + new Date().getMinutes() / 60; return h < 10.5 ? 'breakfast' : h < 15 ? 'lunch' : h < 20.5 ? 'dinner' : 'snack'; }
 let foodDate = today();
+let foodSeenToday = foodDate; // the calendar day foodDate was last checked against
+/* If the app stayed open (or suspended on the home screen) past midnight, a Food tab that was showing "today"
+   follows the new day, so food logged after midnight is not written to yesterday. A day the user picked by hand stays. */
+function rollFoodDay() {
+  const t = today();
+  if (t === foodSeenToday) return false;
+  if (foodDate === foodSeenToday) foodDate = t;
+  foodSeenToday = t; return true;
+}
 const foodOn = d => S.food.entries.filter(e => e.date === d);
 function foodTotals(d) { return foodOn(d).reduce((a, e) => ({ kcal: a.kcal + (+e.kcal || 0), p: a.p + (+e.p || 0), f: a.f + (+e.f || 0), c: a.c + (+e.c || 0), n: a.n + 1 }), { kcal: 0, p: 0, f: 0, c: 0, n: 0 }); }
 function fTargets() { const t = S.targets; return { kcal: +t.kcal || 0, p: +t.protein || 0, f: +t.fat || 0, c: +t.carbs || 0 }; }
@@ -827,7 +837,7 @@ function toastUndo(msg, undo) {
 }
 function upsertFood(f) {
   let ex = f.id ? S.food.foods.find(x => x.id === f.id) : null;
-  if (!ex && f.barcode) ex = S.food.foods.find(x => x.barcode === f.barcode);
+  if (!ex && f.barcode) ex = S.food.foods.find(x => x.barcode && sameBarcode(x.barcode, f.barcode));
   if (!ex) ex = S.food.foods.find(x => x.name.toLowerCase() === f.name.toLowerCase() && !x.barcode && !f.barcode);
   if (ex) { Object.assign(ex, f, { id: ex.id, fav: f.fav ?? ex.fav }); return ex; }
   const nf = Object.assign({ fav: false }, f, { id: uid() }); S.food.foods.push(nf); return nf;
@@ -840,6 +850,9 @@ function foodEditor({ food, entry, meal, barcode, note }) {
   if (isEdit && !base) Object.assign(f, { name: entry.name, basis: 'serving', kcal: entry.kcal, p: entry.p, f: entry.f, c: entry.c });
   let qty = isEdit ? (entry.qty || 1) : (f.lastQty || (f.basis === '100g' ? 100 : 1));
   if (isEdit && !base) qty = 1;
+  // Editing shows the numbers this entry was logged with (per its own basis), not the saved food's current numbers,
+  // so opening an old entry and saving it unchanged never rewrites it after the saved food was edited later.
+  if (isEdit && base) { const per = perUnitFromEntry(entry); Object.assign(f, { basis: per.basis, kcal: per.kcal, p: per.p, f: per.f, c: per.c }); qty = per.qty; }
   const m0 = isEdit ? entry.meal : (meal || defaultMeal());
   openSheet(`<h2>${isEdit ? 'Edit entry' : f.barcode ? 'Log scanned food' : 'Quick add'}</h2>
     ${note ? `<div class="muted small" style="margin-bottom:6px">${esc(note)}</div>` : ''}
@@ -858,9 +871,25 @@ function foodEditor({ food, entry, meal, barcode, note }) {
     <div class="row" style="margin-top:10px"><button class="primary grow" id="feSave">${isEdit ? 'Save changes' : 'Log food'}</button></div>
     <div class="row" style="margin-top:8px">${isEdit ? '<button class="grow danger" id="feDel">Delete entry</button>' : ''}<button class="ghost grow" id="feX">Cancel</button></div>`, sh => {
     let basis = f.basis === '100g' ? '100g' : 'serving';
+    let basisNote = '';
     const read = () => ({ name: $('#feName', sh).value.trim(), basis, kcal: num($('#feK', sh).value) || 0, p: num($('#feP', sh).value) || 0, f: num($('#feF', sh).value) || 0, c: num($('#feC', sh).value) || 0 });
-    const upd = () => { const x = read(), q = num($('#feQ', sh).value) || 0, s = scaled(x, q); $('#feTot', sh).textContent = `${r0(s.kcal)} kcal · ${r1(s.p)}P ${r1(s.f)}F ${r1(s.c)}C`; };
-    sh.querySelectorAll('#feBasis button').forEach(b => b.onclick = () => { basis = b.dataset.b; sh.querySelectorAll('#feBasis button').forEach(x => x.classList.toggle('on', x === b)); $('#feQL', sh).textContent = basis === '100g' ? 'Amount eaten (grams)' : 'Servings eaten'; const q = $('#feQ', sh); if (basis === '100g' && (+q.value || 0) < 5) q.value = f.servingG || 100; if (basis === 'serving' && (+q.value || 0) > 20) q.value = 1; upd(); });
+    const upd = () => { const x = read(), q = num($('#feQ', sh).value) || 0, s = scaled(x, q); $('#feTot', sh).textContent = `${r0(s.kcal)} kcal · ${r1(s.p)}P ${r1(s.f)}F ${r1(s.c)}C`; if (basisNote) $('#feTot', sh).textContent += ` (${basisNote})`; };
+    sh.querySelectorAll('#feBasis button').forEach(b => b.onclick = () => {
+      const nb = b.dataset.b; if (nb === basis) return;
+      const q = $('#feQ', sh), qv = num(q.value) || 0, sg = +f.servingG || 0;
+      const conv = convertBasis({ kcal: num($('#feK', sh).value) || 0, p: num($('#feP', sh).value) || 0, f: num($('#feF', sh).value) || 0, c: num($('#feC', sh).value) || 0 }, basis, nb, sg);
+      if (conv) {
+        // keep the amount of food the same: servings <-> grams via the serving weight
+        $('#feK', sh).value = r1(conv.kcal); $('#feP', sh).value = r1(conv.p); $('#feF', sh).value = r1(conv.f); $('#feC', sh).value = r1(conv.c);
+        q.value = nb === '100g' ? r1(qv * sg) : r1(qv / sg);
+        basisNote = '';
+      } else {
+        basisNote = 'serving weight unknown, so the numbers were not converted; check them';
+        if (nb === '100g' && qv < 5) q.value = sg || 100; if (nb === 'serving' && qv > 20) q.value = 1;
+      }
+      basis = nb; sh.querySelectorAll('#feBasis button').forEach(x => x.classList.toggle('on', x === b)); $('#feQL', sh).textContent = basis === '100g' ? 'Amount eaten (grams)' : 'Servings eaten';
+      upd();
+    });
     sh.querySelectorAll('input').forEach(i => i.addEventListener('input', upd)); upd();
     $('#feX', sh).onclick = closeSheet;
     if (isEdit) $('#feDel', sh).onclick = () => { S.food.entries = S.food.entries.filter(x => x.id !== entry.id); save(); closeSheet(); render(); toast('Deleted'); };
@@ -1037,6 +1066,21 @@ async function decodeImageFile(file) {
   }
   return null;
 }
+/* Basis of a logged entry, read back from its qtyText ("80 g" = per 100 g, "2 × cup" = servings). */
+function entryBasis(e) { return /^\s*[\d.]+\s*g\s*$/.test(String(e.qtyText || '')) ? '100g' : 'serving'; }
+/* Per-basis numbers implied by a logged entry (entries store the scaled totals and the quantity). */
+function perUnitFromEntry(e) {
+  const basis = entryBasis(e), qty = +e.qty || 1, k = basis === '100g' ? qty / 100 : qty;
+  const per = v => k > 0 ? r1((+v || 0) / k) : 0;
+  return { basis, qty, kcal: per(e.kcal), p: per(e.p), f: per(e.f), c: per(e.c) };
+}
+/* Convert per-serving <-> per-100 g numbers using the serving weight in grams. Returns null if the weight is unknown. */
+function convertBasis(v, from, to, servingG) {
+  if (from === to) return Object.assign({}, v);
+  const sg = +servingG || 0; if (!(sg > 0)) return null;
+  const k = to === '100g' ? 100 / sg : sg / 100;
+  return { kcal: v.kcal * k, p: v.p * k, f: v.f * k, c: v.c * k };
+}
 function upcEtoA(e) {
   if (!/^[01]\d{7}$/.test(e)) return null; const ns = e[0], d = e.slice(1, 7), ck = e[7], l = d[5]; let m;
   if ('012'.includes(l)) m = d[0] + d[1] + l + '0000' + d[2] + d[3] + d[4];
@@ -1051,9 +1095,36 @@ function codeVariants(code) {
   if (code.length === 12) v.push('0' + code);
   if (code.length === 13 && code[0] === '0') v.push(code.slice(1));
   if (code.length === 14 && code[0] === '0') v.push(code.slice(1));
+  // typed without its leading zero (UPC-A stored or printed as 11 digits)
+  if (code.length === 11) v.push('0' + code, '00' + code);
   return [...new Set(v)];
 }
-function offNum(n, key, basis) { const v = n[`${key}_${basis}`]; return v == null || v === '' ? null : +v; }
+const gtinKey = code => String(code || '').replace(/\D/g, '').padStart(14, '0');
+/* Same product if any lookup variant matches, including 11/12/13/14-digit forms and UPC-E vs its expanded UPC-A. */
+function sameBarcode(a, b) {
+  if (!a || !b) return false;
+  const ka = codeVariants(String(a).replace(/\D/g, '')).map(gtinKey), kb = codeVariants(String(b).replace(/\D/g, '')).map(gtinKey);
+  return ka.some(x => kb.includes(x));
+}
+function offNum(n, key, basis) { const v = n[`${key}_${basis}`]; return v == null || v === '' || isNaN(+v) ? null : +v; }
+/* kcal for a basis: energy-kcal_<basis>, else energy_<basis> or energy-kj_<basis> (both kJ) / 4.184 */
+function offKcal(n, basis) {
+  const k = offNum(n, 'energy-kcal', basis); if (k != null) return k;
+  const kj = offNum(n, 'energy', basis) ?? offNum(n, 'energy-kj', basis);
+  return kj != null ? kj / 4.184 : null;
+}
+/* A macro for a basis. If the per-serving value is missing, scale it from per 100 g (by serving weight, or by the kcal ratio). */
+function offMacro(n, key, basis, sq, kcalS, kcal100) {
+  const v = offNum(n, key, basis); if (v != null) return v;
+  if (basis === 'serving') {
+    const h = offNum(n, key, '100g');
+    if (h != null) {
+      if (sq > 0) return h * sq / 100;
+      if (kcalS != null && kcal100 > 0) return h * kcalS / kcal100;
+    }
+  }
+  return 0;
+}
 async function fetchOFF(code) {
   const ctl = window.AbortController ? new AbortController() : null, to = ctl && setTimeout(() => ctl.abort(), 12000);
   try {
@@ -1067,17 +1138,17 @@ async function fetchOFF(code) {
 }
 function foodFromOFF(code, p) {
   const n = p.nutriments || {};
-  const kcalS = offNum(n, 'energy-kcal', 'serving') ?? (offNum(n, 'energy', 'serving') != null ? offNum(n, 'energy', 'serving') / 4.184 : null);
-  const kcal100 = offNum(n, 'energy-kcal', '100g') ?? (offNum(n, 'energy', '100g') != null ? offNum(n, 'energy', '100g') / 4.184 : null);
+  const kcalS = offKcal(n, 'serving');
+  const kcal100 = offKcal(n, '100g');
   const name = [p.brands && p.brands.split(',')[0].trim(), p.product_name].filter(Boolean).join(' ').trim() || `Barcode ${code}`;
   const sq = +p.serving_quantity || null;
-  if (kcalS != null) return { name, basis: 'serving', kcal: r1(kcalS), p: r1(offNum(n, 'proteins', 'serving') || 0), f: r1(offNum(n, 'fat', 'serving') || 0), c: r1(offNum(n, 'carbohydrates', 'serving') || 0), servingText: p.serving_size || 'serving', servingG: sq, barcode: code, source: 'openfoodfacts' };
-  if (kcal100 != null) return { name, basis: '100g', kcal: r1(kcal100), p: r1(offNum(n, 'proteins', '100g') || 0), f: r1(offNum(n, 'fat', '100g') || 0), c: r1(offNum(n, 'carbohydrates', '100g') || 0), servingText: p.serving_size || '', servingG: sq, barcode: code, source: 'openfoodfacts', lastQty: sq || 100 };
+  if (kcalS != null) return { name, basis: 'serving', kcal: r1(kcalS), p: r1(offMacro(n, 'proteins', 'serving', sq, kcalS, kcal100)), f: r1(offMacro(n, 'fat', 'serving', sq, kcalS, kcal100)), c: r1(offMacro(n, 'carbohydrates', 'serving', sq, kcalS, kcal100)), servingText: p.serving_size || 'serving', servingG: sq, barcode: code, source: 'openfoodfacts' };
+  if (kcal100 != null) return { name, basis: '100g', kcal: r1(kcal100), p: r1(offMacro(n, 'proteins', '100g')), f: r1(offMacro(n, 'fat', '100g')), c: r1(offMacro(n, 'carbohydrates', '100g')), servingText: p.serving_size || '', servingG: sq, barcode: code, source: 'openfoodfacts', lastQty: sq || 100 };
   return { name, basis: 'serving', kcal: '', p: '', f: '', c: '', servingText: p.serving_size || '', barcode: code, source: 'openfoodfacts' };
 }
 async function lookupBarcode(code) {
   const vars = codeVariants(code);
-  const local = S.food.foods.find(x => x.barcode && vars.includes(x.barcode));
+  const local = S.food.foods.find(x => x.barcode && sameBarcode(x.barcode, code));
   if (local) return foodEditor({ food: local, meal: defaultMeal(), note: 'Found in your saved foods.' });
   toast('Looking up ' + code + '…');
   let err = null;
@@ -1163,7 +1234,8 @@ function beep() { try { const o = actx.createOscillator(), g = actx.createGain()
 $('#tPlus').onclick = () => { tEnd = Math.max(tEnd, Date.now()) + 15000; $('#timer').classList.remove('done'); clearInterval(tInt); tInt = setInterval(tick, 250); tick(); };
 $('#tMinus').onclick = () => { tEnd -= 15000; tick(); };
 $('#tStop').onclick = () => { clearInterval(tInt); $('#timer').classList.add('hidden'); document.body.classList.remove('timing'); };
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#timer').classList.contains('hidden')) tick(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#timer').classList.contains('hidden')) tick(); if (!document.hidden && rollFoodDay() && tab === 'food') render(); });
+window.addEventListener('pageshow', () => { if (rollFoodDay() && tab === 'food') render(); });
 
 /* ---------- Boot ---------- */
 function hashImport() {
